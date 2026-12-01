@@ -5,11 +5,6 @@ A live data-flow graph for the app you are running. Click something in your app 
 Dev only. No dependencies. Two files.
 
 
-## Live demo
-
-[Try the demo](https://nxrzd.github.io/flowscope/demo.html)
-
-
 | File | Where it goes | What it does |
 |---|---|---|
 | `flowscope.ts` (or `flowscope.js`) | frontend `src/` | Records hops and draws the panel |
@@ -90,3 +85,8 @@ Nodes appear on their own. Every endpoint your app calls becomes a Network node,
 - In React the owning component is the nearest one, so a shared `Button` component will show as `Button`, not the page it sits on.
 - If hops arrive faster than the sphere can play them, it keeps the latest 80 and skips the rest. They all stay in the list.
 - Each column holds 12 nodes; the least recently used one is dropped after that.
+
+
+## Live demo
+
+[Try the demo](https://nxrzd.github.io/flowscope/demo.html)
