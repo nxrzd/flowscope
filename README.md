@@ -33,13 +33,13 @@ That alone shows clicks, form submits, every `fetch`/XHR request and its respons
 ```ts
 import { trace, Traced, state, watchSocket } from './flowscope';
 
-export const playerApi = trace({ search, getProfile }, 'playerApi');  // any object of functions
+export const bookApi = trace({ search, getDetails }, 'bookApi');  // any object of functions
 
-@Traced('PlayerService')            // Angular services; put it above @Injectable
+@Traced('BookService')            // Angular services; put it above @Injectable
 @Injectable({ providedIn: 'root' })
-export class PlayerService {}
+export class BookService {}
 
-@Traced('PlayerList', 'ui')         // components go in the UI column
+@Traced('BookList', 'ui')         // components go in the UI column
 
 state('currentUser', user);         // call where you write a store, signal, subject or context
 watchSocket(socket);                // Socket.IO client
@@ -71,6 +71,7 @@ One sphere travels the graph, one hop at a time, with the hop's name riding abov
 - **Replay** plays the last flow again (everything since your last click).
 - Click a **row** to see its data and explanation, and to send the sphere across that one hop again. Click a **node** to show only the hops that touch it.
 - The dashed line down the middle is the browser/server boundary. Dashed edges that cross it are the wire; they flow while the sphere is on them.
+- **Pop out** moves the whole panel into its own window, so it can sit beside the app or on a second monitor and resize freely. **Dock**, or closing that window, brings it back. If nothing opens, allow popups for the site. Reloading the app closes the popout; press Pop out again.
 - **Alt+Shift+F** shows or hides the panel. **Pause** stops recording. Hover a node for its full name.
 
 Nodes appear on their own. Every endpoint your app calls becomes a Network node, and a click or submit lands on the component that owns the element (React dev builds via the fiber tree, Angular dev builds via `window.ng`). If no component is found, the node is the element itself.
