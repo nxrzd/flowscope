@@ -8,10 +8,10 @@ h1{font-size:18px;margin:0 0 4px}p{margin:0 0 12px;color:#56606e;max-width:60ch}
 button,input{font:inherit;padding:6px 10px;border:1px solid #c3cad3;border-radius:6px;background:#fff}
 button{cursor:pointer}#out{font:12px ui-monospace,monospace;color:#56606e;white-space:pre-wrap}
 </style></head><body>
-<h1>flowscope demo: a pretend app</h1>
+<h1>flowscope demo: a pretend bookshop</h1>
 <p>The server here is faked in the page. Click a button and watch the data travel in the panel. Then press Replay to see the same flow slowly.</p>
-<div class="row"><button id="search">Search players</button><button id="profile">Open profile</button><button id="fail">Broken request</button></div>
-<form id="login" class="row"><input name="email" value="coach@example.com" aria-label="email"><input name="password" type="password" value="hunter2" aria-label="password"><button>Log in</button></form>
+<div class="row"><button id="search">Search books</button><button id="book">Open book</button><button id="fail">Broken request</button></div>
+<form id="login" class="row"><input name="email" value="reader@example.com" aria-label="email"><input name="password" type="password" value="hunter2" aria-label="password"><button>Log in</button></form>
 <div id="out"></div>
 <script type="module">
 const KINDS = ["user", "ui", "code", "state", "net", "server", "data"];
@@ -860,26 +860,26 @@ const fake = (route, ms, hops, status, body) => new Promise((ok) => setTimeout((
 const q = (l, ms = 0.4) => ({ k: 'data', n: 'sqlite', l, ms });
 window.fetch = (url, init = {}) => {
   const m = (init.method || 'GET').toUpperCase();
-  if (url.startsWith('/api/players?')) return fake('GET /api/players', 18, [q('SELECT id, name, position FROM players WHERE name LIKE ?')], 200, [{ id: 7, name: 'Ada Reyes', position: 'GK' }, { id: 12, name: 'Sam Okoye', position: 'CM' }]);
-  if (/^\/api\/players\/\d+$/.test(url)) return fake('GET /api/players/:id', 9, [{ k: 'server', n: 'requireAuth', l: 'token ok' }, q('SELECT * FROM players WHERE id = ?')], 200, { id: 7, name: 'Ada Reyes', position: 'GK', gradYear: 2028 });
-  if (/\/stats$/.test(url)) return fake('GET /api/players/:id/stats', 31, [{ k: 'server', n: 'requireAuth', l: 'token ok' }, q('SELECT season, games, saves FROM stats WHERE player_id = ?', 2.1)], 200, [{ season: 2026, games: 21, saves: 88 }]);
-  if (m === 'POST' && url === '/api/login') return fake('POST /api/login', 140, [q('SELECT id, hash FROM users WHERE email = ?'), { k: 'server', n: 'bcrypt', l: 'compare' }], 200, { user: { id: 3, email: 'coach@example.com', role: 'coach' }, token: 'eyJhbGciOi...' });
-  return fake('GET /api/reports', 4, [q('SELECT * FROM reports')], 500, { error: 'no such table: reports' });
+  if (url.startsWith('/api/books?')) return fake('GET /api/books', 18, [q('SELECT id, title, author FROM books WHERE title LIKE ?')], 200, [{ id: 42, title: 'The Tidewater Almanac', author: 'M. Okafor' }, { id: 57, title: 'A Field Guide to Small Hours', author: 'L. Brandt' }]);
+  if (/^\/api\/books\/\d+$/.test(url)) return fake('GET /api/books/:id', 9, [{ k: 'server', n: 'requireAuth', l: 'token ok' }, q('SELECT * FROM books WHERE id = ?')], 200, { id: 42, title: 'The Tidewater Almanac', author: 'M. Okafor', price: 18.5, inStock: 6 });
+  if (/\/reviews$/.test(url)) return fake('GET /api/books/:id/reviews', 31, [{ k: 'server', n: 'requireAuth', l: 'token ok' }, q('SELECT rating, body FROM reviews WHERE book_id = ?', 2.1)], 200, [{ rating: 5, body: 'Read it in one sitting.' }, { rating: 4, body: 'Slow start, great ending.' }]);
+  if (m === 'POST' && url === '/api/login') return fake('POST /api/login', 140, [q('SELECT id, hash FROM users WHERE email = ?'), { k: 'server', n: 'bcrypt', l: 'compare' }], 200, { user: { id: 3, email: 'reader@example.com', role: 'member' }, token: 'eyJhbGciOi...' });
+  return fake('GET /api/wishlist', 4, [q('SELECT * FROM wishlist')], 500, { error: 'no such table: wishlist' });
 };
 
 start();
 
 /* ----- pretend app code ----- */
 const out = document.getElementById('out');
-const players = trace({
-  async search(term) { const r = await fetch('/api/players?q=' + term); return r.json(); },
-  async profile(id) {
-    const player = await (await fetch('/api/players/' + id)).json();
-    const stats = await (await fetch('/api/players/' + id + '/stats')).json();
-    return { ...player, stats };
+const books = trace({
+  async search(term) { const r = await fetch('/api/books?q=' + term); return r.json(); },
+  async details(id) {
+    const book = await (await fetch('/api/books/' + id)).json();
+    const reviews = await (await fetch('/api/books/' + id + '/reviews')).json();
+    return { ...book, reviews };
   },
-  async reports() { const r = await fetch('/api/reports'); if (!r.ok) throw new Error('reports failed: ' + r.status); return r.json(); },
-}, 'PlayerService');
+  async wishlist() { const r = await fetch('/api/wishlist'); if (!r.ok) throw new Error('wishlist failed: ' + r.status); return r.json(); },
+}, 'BookService');
 const auth = trace({
   async login(email, password) {
     const r = await fetch('/api/login', { method: 'POST', body: JSON.stringify({ email, password }) });
@@ -890,9 +890,9 @@ const auth = trace({
 }, 'AuthService');
 
 const say = (v) => (out.textContent = JSON.stringify(v));
-document.getElementById('search').onclick = async () => { const list = await players.search('a'); state('playerList', list); say(list); };
-document.getElementById('profile').onclick = async () => say(await players.profile(7));
-document.getElementById('fail').onclick = () => players.reports().catch((e) => say(String(e)));
+document.getElementById('search').onclick = async () => { const list = await books.search('the'); state('bookList', list); say(list); };
+document.getElementById('book').onclick = async () => say(await books.details(42));
+document.getElementById('fail').onclick = () => books.wishlist().catch((e) => say(String(e)));
 document.getElementById('login').onsubmit = async (e) => { e.preventDefault(); const f = new FormData(e.target); say(await auth.login(f.get('email'), f.get('password'))); };
-if (location.hash !== '#idle') setTimeout(() => { const t = document.getElementById(location.hash.slice(1) || 'profile'); t.requestSubmit ? t.requestSubmit() : t.click(); }, 400);
+if (location.hash !== '#idle') setTimeout(() => { const t = document.getElementById(location.hash.slice(1) || 'book'); t.requestSubmit ? t.requestSubmit() : t.click(); }, 400);
 </script></body></html>
