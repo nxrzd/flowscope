@@ -6,8 +6,8 @@
  *   start();                       // patches fetch/XHR, listens to clicks, opens the panel
  *
  * Optional, to see your own code as nodes:
- *   const api = trace(apiObject, 'PlayerApi');     // any object or service instance
- *   @Traced('PlayerService') class PlayerService   // Angular / class style
+ *   const api = trace(apiObject, 'BookApi');     // any object or service instance
+ *   @Traced('BookService') class BookService     // Angular / class style
  *   state('currentUser', user);                    // when you write shared state
  *   watchSocket(socket);                           // Socket.IO client
  */
@@ -449,6 +449,10 @@ function explain(h: H): string {
 
 /* ---------- panel ---------- */
 
+let view: Window = window;          // the window the panel lives in: the app's, or the popout
+let pop: Window | null = null;
+let hintEl: HTMLElement | null = null;
+let keyBound = false;
 let host: HTMLElement | null = null;
 let root: ShadowRoot | null = null;
 let canvas: HTMLCanvasElement | null = null;
@@ -488,12 +492,13 @@ section{height:45%;overflow:auto;padding:8px;border-top:1px solid #2b3440;backgr
 section h4{margin:0 0 4px;color:#fff;font-weight:700;white-space:normal}
 section p{margin:0 0 6px;color:#a9b4c2;font-family:system-ui,sans-serif;font-size:12.5px;line-height:1.45}
 pre{margin:0;white-space:pre-wrap;word-break:break-word;color:#9ecbff}
+.p.pop{inset:0;width:auto;height:auto;border:0;border-radius:0}
 .chip{position:fixed;right:12px;bottom:12px;z-index:2147483646;padding:5px 10px;border-radius:14px}
 .chip.off{display:none}
 `;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, cls?: string): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
+  const e = view.document.createElement(tag);
   if (text != null) e.textContent = text;
   if (cls) e.className = cls;
   return e;
@@ -504,9 +509,9 @@ function buildPanel(open: boolean): void {
   host.id = 'flowscope';
   root = host.attachShadow({ mode: 'open' });
   const style = el('style', CSS);
-  const panel = el('div', undefined, 'p');
+  const panel = el('div', undefined, pop ? 'p pop' : 'p');
   const head = el('header');
-  const hint = el('span', 'click a node to filter, a row for details');
+  const hint = (hintEl = el('span', 'click a node to filter, a row for details'));
   head.append(el('b', 'flowscope'), hint);
   const chip = el('button', 'flow', 'chip off');
   const btn = (label: string, title: string, fn: () => void): HTMLButtonElement => {
@@ -542,8 +547,9 @@ function buildPanel(open: boolean): void {
     }),
     mode, slider, speedLabel, rec,
     btn('Clear', 'Forget everything recorded', clear),
-    size,
-    btn('Hide', 'Alt+Shift+F brings it back', () => toggle(false)),
+    ...(pop
+      ? [btn('Dock', 'Put the panel back inside the app window', dock)]
+      : [btn('Pop out', 'Move the panel to its own window', popOut), size, btn('Hide', 'Alt+Shift+F brings it back', () => toggle(false))]),
   );
   canvas = el('canvas');
   const main = el('main'), aside = el('aside'), log = el('ol'), det = el('section');
@@ -569,12 +575,50 @@ function buildPanel(open: boolean): void {
     const hit = [...nodes.values()].find((n) => Math.abs(x - n.x) < n.w / 2 && Math.abs(y - n.y) < 14);
     canvas!.title = hit ? `${META[hit.kind].title}: ${hit.label} (${hit.hits} hits)` : '';
   };
-  window.addEventListener('keydown', (e) => {
-    if (e.altKey && e.shiftKey && e.code === 'KeyF') toggle(!visible);
-  });
-  window.addEventListener('resize', kick);
-  (document.body || document.documentElement).append(host);
+  if (!keyBound) {
+    keyBound = true;
+    window.addEventListener('keydown', (e) => {
+      if (e.altKey && e.shiftKey && e.code === 'KeyF' && !pop) toggle(!visible);
+    });
+    window.addEventListener('pagehide', () => pop?.close());
+  }
+  view.addEventListener('resize', kick);
+  (view.document.body || view.document.documentElement).append(host);
   toggle(open);
+}
+
+/** Move the whole panel into its own browser window (second monitor, or beside the app). */
+function popOut(): void {
+  const w = window.open('', 'flowscope', 'popup,width=1100,height=640');
+  if (!w) {
+    if (hintEl) hintEl.textContent = 'The browser blocked the popup. Allow popups for this site, then press Pop out again.';
+    return;
+  }
+  w.document.title = 'flowscope';
+  w.document.body.replaceChildren();
+  w.document.body.style.cssText = 'margin:0;background:#0f1419';
+  view.cancelAnimationFrame(raf);
+  raf = 0;
+  host?.remove();
+  pop = view = w;
+  buildPanel(true);
+  w.addEventListener('pagehide', dock);
+  const watch = setInterval(() => {
+    if (pop !== w) clearInterval(watch);
+    else if (w.closed) dock();
+  }, 800);
+}
+
+/** Bring the panel back into the app window. Also runs when the popout is closed. */
+function dock(): void {
+  if (!pop) return;
+  const w = pop;
+  pop = null;
+  view = window;
+  raf = 0;
+  host?.remove();
+  buildPanel(true);
+  try { w.close(); } catch { /* already closed */ }
 }
 
 function toggle(show: boolean): void {
@@ -602,7 +646,7 @@ function replay(): void {
 }
 
 function kick(): void {
-  if (!raf && visible && canvas) raf = requestAnimationFrame(frame);
+  if (!raf && visible && canvas) raf = view.requestAnimationFrame(frame);
 }
 
 function frame(): void {
@@ -612,13 +656,13 @@ function frame(): void {
   const moving = layout();
   draw(t);
   if (dirty) renderLog();
-  if (cur || (queue.length && (!manual || allow > 0)) || moving || t < glowUntil) raf = requestAnimationFrame(frame);
+  if (cur || (queue.length && (!manual || allow > 0)) || moving || t < glowUntil) raf = view.requestAnimationFrame(frame);
 }
 
 function layout(): boolean {
   const c = canvas!;
   const w = c.clientWidth, h = c.clientHeight;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = view.devicePixelRatio || 1;
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
     c.width = Math.round(w * dpr);
     c.height = Math.round(h * dpr);
@@ -667,7 +711,7 @@ function fit(g: CanvasRenderingContext2D, s: string, w: number): string {
 function draw(t: number): void {
   const c = canvas!;
   const g = c.getContext('2d')!;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = view.devicePixelRatio || 1;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, c.clientWidth, c.clientHeight);
   g.textBaseline = 'middle';
