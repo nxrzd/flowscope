@@ -4,6 +4,12 @@ A live data-flow graph for the app you are running. Click something in your app 
 
 Dev only. No dependencies. Two files.
 
+
+## Live demo
+
+[Try the demo](https://nxrzd.github.io/flowscope/demo.html)
+
+
 | File | Where it goes | What it does |
 |---|---|---|
 | `flowscope.ts` (or `flowscope.js`) | frontend `src/` | Records hops and draws the panel |
