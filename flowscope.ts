@@ -25,7 +25,12 @@ export interface Options {
   ignore?: RegExp;
   /** Start with the panel open. Default true. */
   open?: boolean;
+  /** Start in Predict mode: guess each flow's path before it plays. Default: last choice, else false. */
+  predict?: boolean;
 }
+
+/** One scored Predict round. Also sent as a `flowscope:predict` event on window. */
+export interface PredictResult { flow: string; score: number; guess: string[]; actual: string[]; at: string }
 
 interface N { id: string; kind: Kind; label: string; hits: number; seen: number; x: number; y: number; tx: number; ty: number; w: number }
 interface E { a: string; b: string; count: number; last: number }
@@ -64,6 +69,14 @@ let paused = false;
 let ignore = /\/@vite|\/@fs\/|\/@id\/|\/node_modules\/|hot-update|\/socket\.io\/|\/sockjs-node|\/ng-cli-ws/;
 
 const now = (): number => performance.now();
+
+/* ---------- predict mode state ---------- */
+
+let predicting = false;             // Predict mode is on
+let pending: number | null = null;  // hop number that started the flow being guessed
+let guess: string[] = [];           // node ids the learner clicked, in order
+let known = new Set<string>();      // edges that existed before the flow, the only ones drawn while guessing
+let verdict: (PredictResult & { hit: boolean[] }) | null = null;
 
 /* ---------- data previews (truncated, secrets redacted) ---------- */
 
@@ -144,6 +157,13 @@ export function hop(from: string, to: string, label: string, data?: unknown, o: 
   hops.push(h);
   if (hops.length > 400) hops.shift();
   if (!back && (b.kind === 'ui' || b.kind === 'code')) cause = { id: to, t };
+  if (predicting && !back && a.kind === 'user' && pending == null) {
+    pending = h.n; guess = []; verdict = null; selected = null;
+    known = new Set([...edges.keys()].filter((k) => k !== ea + '>' + eb || e!.count > 1));
+    queue = []; cur = null;
+    if (hintEl) hintEl.textContent = 'Predict: click the nodes this flow visits, in order, then press Check';
+  }
+  if (pending != null) { dirty = true; kick(); return; } // hold playback until the guess is checked
   queue.push(h);
   if (queue.length > 80) queue.splice(0, queue.length - 80); // under heavy traffic, skip ahead
   dirty = true;
@@ -447,6 +467,72 @@ function explain(h: H): string {
   return 'Data moved between these two nodes.';
 }
 
+/* ---------- predict mode ---------- */
+
+/** The nodes a flow visits, in order: every forward hop's destination, without repeats in a row. */
+function pathOf(from: number): string[] {
+  const out: string[] = [];
+  for (const h of hops) {
+    if (h.n < from || h.back) continue;
+    if (h.n > from && nodes.get(h.from)?.kind === 'user') break; // the next flow started
+    if (out[out.length - 1] !== h.to) out.push(h.to);
+  }
+  return out;
+}
+
+/** Longest common subsequence, with which items of b were matched. */
+function lcs(a: string[], b: string[]): { len: number; hit: boolean[] } {
+  const m = a.length, n = b.length;
+  const d: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) for (let j = n - 1; j >= 0; j--)
+    d[i][j] = a[i] === b[j] ? d[i + 1][j + 1] + 1 : Math.max(d[i + 1][j], d[i][j + 1]);
+  const hit = new Array<boolean>(n).fill(false);
+  for (let i = 0, j = 0; i < m && j < n;) {
+    if (a[i] === b[j]) { hit[j] = true; i++; j++; } else if (d[i + 1][j] >= d[i][j + 1]) i++; else j++;
+  }
+  return { len: d[0][0], hit };
+}
+
+function flowName(from: number): string {
+  const h = hops.find((x) => x.n === from);
+  return h ? `${h.label} @ ${short(h.to)}` : 'flow';
+}
+
+/** Score the guess against what really happened, then play the flow. */
+function check(): void {
+  if (pending == null) return;
+  const actual = pathOf(pending);
+  const { len, hit } = lcs(guess, actual);
+  const score = actual.length ? Math.round((100 * len) / Math.max(actual.length, guess.length)) : 0;
+  verdict = { flow: flowName(pending), score, guess: guess.map(short), actual: actual.map(short), at: new Date().toISOString(), hit };
+  try {
+    const all = JSON.parse(localStorage.getItem('flowscope.rounds') || '[]') as PredictResult[];
+    all.push({ flow: verdict.flow, score, guess: verdict.guess, actual: verdict.actual, at: verdict.at });
+    localStorage.setItem('flowscope.rounds', JSON.stringify(all.slice(-200)));
+  } catch { /* storage blocked */ }
+  try { window.dispatchEvent(new CustomEvent('flowscope:predict', { detail: { flow: verdict.flow, score, guess: verdict.guess, actual: verdict.actual, at: verdict.at } })); } catch { /* old browser */ }
+  const first = pending;
+  pending = null;
+  guess = [];
+  selected = null;
+  cur = null;
+  queue = hops.filter((h) => h.n >= first && nodes.has(h.from) && nodes.has(h.to));
+  if (manual) allow = 1;
+  if (hintEl) hintEl.textContent = `Predict score ${score}%. Watch the real flow play.`;
+  dirty = true;
+  kick();
+}
+
+function setPredict(v: boolean): void {
+  predicting = v;
+  try { localStorage.setItem('flowscope.predict', v ? '1' : '0'); } catch { /* storage blocked */ }
+  if (!v && pending != null) { const p = pending; pending = null; queue = hops.filter((h) => h.n >= p); }
+  guess = []; verdict = null;
+  if (hintEl) hintEl.textContent = v ? 'Predict on: click something in your app, then guess where its data goes' : 'click a node to filter, a row for details';
+  dirty = true;
+  kick();
+}
+
 /* ---------- panel ---------- */
 
 let view: Window = window;          // the window the panel lives in: the app's, or the popout
@@ -538,7 +624,16 @@ function buildPanel(open: boolean): void {
   });
   const rec = btn('Pause', 'Stop or resume recording', () => { paused = !paused; rec.textContent = paused ? 'Resume' : 'Pause'; });
   const size = btn('Expand', 'Fill the window', () => { size.textContent = panel.classList.toggle('max') ? 'Shrink' : 'Expand'; kick(); });
+  const pred = btn('Predict', 'Guess the path of each flow before it plays, and get a score', () => {
+    setPredict(!predicting);
+    pred.classList.toggle('on', predicting);
+    chk.style.display = predicting ? '' : 'none';
+  });
+  pred.classList.toggle('on', predicting);
+  const chk = btn('Check', 'Score your guess and play the real flow', check);
+  chk.style.display = predicting ? '' : 'none';
   head.append(
+    pred, chk,
     btn('Replay', 'Play the last flow again from your last click', replay),
     btn('Step', 'Move the sphere one hop (switches to Manual)', () => {
       if (!manual) mode.click();
@@ -564,6 +659,12 @@ function buildPanel(open: boolean): void {
     const r = canvas!.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
     const hit = [...nodes.values()].find((n) => Math.abs(x - n.x) < n.w / 2 && Math.abs(y - n.y) < 14);
+    if (pending != null) {
+      if (hit && hit.kind !== 'user') guess.push(hit.id);
+      dirty = true;
+      kick();
+      return;
+    }
     filter = hit && filter !== hit.id ? hit.id : null;
     hint.textContent = filter ? `showing only: ${nodes.get(filter)!.label} (click it again to clear)` : 'click a node to filter, a row for details';
     dirty = true;
@@ -573,7 +674,7 @@ function buildPanel(open: boolean): void {
     const r = canvas!.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
     const hit = [...nodes.values()].find((n) => Math.abs(x - n.x) < n.w / 2 && Math.abs(y - n.y) < 14);
-    canvas!.title = hit ? `${META[hit.kind].title}: ${hit.label} (${hit.hits} hits)` : '';
+    canvas!.title = hit ? `${META[hit.kind].title}: ${hit.label}` + (pending == null ? ` (${hit.hits} hits)` : '') : '';
   };
   if (!keyBound) {
     keyBound = true;
@@ -632,6 +733,7 @@ function toggle(show: boolean): void {
 function clear(): void {
   nodes.clear(); edges.clear(); hops.length = 0; queue = []; cur = null; glow.clear();
   filter = null; selected = null; active = 0; dirty = true;
+  pending = null; guess = []; verdict = null;
   kick();
 }
 
@@ -733,9 +835,9 @@ function draw(t: number): void {
     g.fillText(META[n.kind].title.toUpperCase(), n.tx, 12);
   }
 
-  for (const e of edges.values()) {
+  for (const [key, e] of edges) {
     const a = nodes.get(e.a), b = nodes.get(e.b);
-    if (!a || !b) continue;
+    if (!a || !b || (pending != null && !known.has(key))) continue;
     const dim = filter && e.a !== filter && e.b !== filter;
     const live = !!cur && ((cur.h.from === e.a && cur.h.to === e.b) || (cur.h.from === e.b && cur.h.to === e.a));
     // an edge that crosses from the browser to the server is the wire: drawn dashed, and it flows while in use
@@ -817,6 +919,28 @@ function draw(t: number): void {
     g.globalAlpha = 1;
   }
 
+  // predict mode: number the nodes in the order they were guessed
+  if (pending != null || verdict) {
+    const order = pending != null ? guess : [];
+    g.font = '700 10px system-ui, sans-serif';
+    order.forEach((id, i) => {
+      const n = nodes.get(id);
+      if (!n) return;
+      const bx = n.x + n.w / 2 - 4 - 9 * (order.slice(0, i).filter((x) => x === id).length), by = n.y - 12;
+      g.fillStyle = '#f5c451';
+      g.beginPath(); g.arc(bx, by, 7, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#0f1419';
+      g.fillText(String(i + 1), bx, by + 0.5);
+    });
+    if (pending != null) {
+      g.font = '11px system-ui, sans-serif';
+      g.textAlign = 'left';
+      g.fillStyle = '#f5c451';
+      g.fillText(`Guess ${guess.length} step${guess.length === 1 ? '' : 's'}. Click nodes in order, then press Check.`, 8, c.clientHeight - 9);
+      g.textAlign = 'center';
+    }
+  }
+
   if (ball) {
     ball.trail.forEach(([x, y], i) => {
       g.globalAlpha = 0.28 - i * 0.06;
@@ -857,7 +981,7 @@ function short(id: string): string {
 function renderLog(): void {
   dirty = false;
   const log = root!.getElementById('log')!, det = root!.getElementById('det')!;
-  const list = hops.filter((h) => !filter || h.from === filter || h.to === filter).slice(-80).reverse();
+  const list = hops.filter((h) => (pending == null || h.n < pending) && (!filter || h.from === filter || h.to === filter)).slice(-80).reverse();
   log.replaceChildren(
     ...list.map((h) => {
       const li = el('li', undefined, (h.err ? 'err ' : '') + (h === selected ? 'sel ' : '') + (h.n === active ? 'act' : ''));
@@ -871,6 +995,39 @@ function renderLog(): void {
       return li;
     }),
   );
+  if (pending != null) {
+    const undo = el('button', 'Undo');
+    undo.onclick = () => { guess.pop(); dirty = true; kick(); };
+    const reset = el('button', 'Start over');
+    reset.onclick = () => { guess = []; dirty = true; kick(); };
+    const ol = el('ol');
+    guess.forEach((id, i) => ol.append(el('li', `${i + 1}. ${short(id)}`)));
+    det.replaceChildren(
+      el('h4', `Predict: ${flowName(pending)}`),
+      el('p', 'The flow is recorded but hidden. Click the nodes its data will reach, in order (code, state, network, server, database). Then press Check in the header.'),
+      ol, undo, reset,
+    );
+    return;
+  }
+  if (verdict && !selected) {
+    const v = verdict;
+    const rows = el('ol');
+    v.actual.forEach((a, i) => {
+      const li = el('li', `${v.hit[i] ? '✓' : '✗'} ${i + 1}. ${a}`);
+      if (!v.hit[i]) li.className = 'err';
+      rows.append(li);
+    });
+    const cmd = `quest.py trace ${v.score} --flow "${v.flow.replace(/"/g, "'")}"`;
+    const copy = el('button', 'Copy quest command');
+    copy.title = cmd;
+    copy.onclick = () => { navigator.clipboard?.writeText(cmd).then(() => (copy.textContent = 'Copied'), () => (copy.textContent = cmd)); };
+    det.replaceChildren(
+      el('h4', `Score ${v.score}%  ·  ${v.flow}`),
+      el('p', `You guessed ${v.guess.length} step${v.guess.length === 1 ? '' : 's'}; the real flow had ${v.actual.length}. ✗ marks the steps you missed. Click a row in the list to study a hop.`),
+      rows, copy,
+    );
+    return;
+  }
   const h = selected ?? list.find((x) => x.n === active) ?? list[0];
   if (!h) { det.replaceChildren(el('p', 'Each row is one hop of data. Select one to see what moved and why.')); return; }
   det.replaceChildren(
@@ -890,6 +1047,9 @@ export function start(opts: Options = {}): void {
   if (opts.http !== false) patchHttp();
   if (opts.dom !== false) patchDom();
   if (opts.nav !== false) patchNav();
+  let saved: string | null = null;
+  try { saved = localStorage.getItem('flowscope.predict'); } catch { /* storage blocked */ }
+  predicting = opts.predict ?? saved === '1';
   const go = (): void => buildPanel(opts.open !== false);
   if (document.body) go(); else document.addEventListener('DOMContentLoaded', go);
 }

@@ -10,6 +10,7 @@ button{cursor:pointer}#out{font:12px ui-monospace,monospace;color:#56606e;white-
 </style></head><body>
 <h1>flowscope demo: a pretend bookshop</h1>
 <p>The server here is faked in the page. Click a button and watch the data travel in the panel. Then press Replay to see the same flow slowly.</p>
+<p>Press <b>Predict</b> in the panel to play it as a game: click a button here, guess the nodes the data will reach in order, then press Check to score your guess and watch the real flow.</p>
 <div class="row"><button id="search">Search books</button><button id="book">Open book</button><button id="fail">Broken request</button></div>
 <form id="login" class="row"><input name="email" value="reader@example.com" aria-label="email"><input name="password" type="password" value="hunter2" aria-label="password"><button>Log in</button></form>
 <div id="out"></div>
@@ -45,6 +46,11 @@ let on = false;
 let paused = false;
 let ignore = /\/@vite|\/@fs\/|\/@id\/|\/node_modules\/|hot-update|\/socket\.io\/|\/sockjs-node|\/ng-cli-ws/;
 const now = () => performance.now();
+let predicting = false;
+let pending = null;
+let guess = [];
+let known = /* @__PURE__ */ new Set();
+let verdict = null;
 function preview(v, d = 0) {
   if (v == null || typeof v === "number" || typeof v === "boolean") return v;
   if (typeof v === "string") return v.length > 120 ? v.slice(0, 120) + "\u2026" : v;
@@ -118,6 +124,21 @@ function hop(from, to, label, data, o = {}) {
   hops.push(h);
   if (hops.length > 400) hops.shift();
   if (!back && (b.kind === "ui" || b.kind === "code")) cause = { id: to, t };
+  if (predicting && !back && a.kind === "user" && pending == null) {
+    pending = h.n;
+    guess = [];
+    verdict = null;
+    selected = null;
+    known = new Set([...edges.keys()].filter((k) => k !== ea + ">" + eb || e.count > 1));
+    queue = [];
+    cur = null;
+    if (hintEl) hintEl.textContent = "Predict: click the nodes this flow visits, in order, then press Check";
+  }
+  if (pending != null) {
+    dirty = true;
+    kick();
+    return;
+  }
   queue.push(h);
   if (queue.length > 80) queue.splice(0, queue.length - 80);
   dirty = true;
@@ -384,6 +405,79 @@ function explain(h) {
   if (b === "ui") return "The UI was updated or navigated.";
   return "Data moved between these two nodes.";
 }
+function pathOf(from) {
+  const out = [];
+  for (const h of hops) {
+    if (h.n < from || h.back) continue;
+    if (h.n > from && nodes.get(h.from)?.kind === "user") break;
+    if (out[out.length - 1] !== h.to) out.push(h.to);
+  }
+  return out;
+}
+function lcs(a, b) {
+  const m = a.length, n = b.length;
+  const d = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) for (let j = n - 1; j >= 0; j--)
+    d[i][j] = a[i] === b[j] ? d[i + 1][j + 1] + 1 : Math.max(d[i + 1][j], d[i][j + 1]);
+  const hit = new Array(n).fill(false);
+  for (let i = 0, j = 0; i < m && j < n; ) {
+    if (a[i] === b[j]) {
+      hit[j] = true;
+      i++;
+      j++;
+    } else if (d[i + 1][j] >= d[i][j + 1]) i++;
+    else j++;
+  }
+  return { len: d[0][0], hit };
+}
+function flowName(from) {
+  const h = hops.find((x) => x.n === from);
+  return h ? `${h.label} @ ${short(h.to)}` : "flow";
+}
+function check() {
+  if (pending == null) return;
+  const actual = pathOf(pending);
+  const { len, hit } = lcs(guess, actual);
+  const score = actual.length ? Math.round(100 * len / Math.max(actual.length, guess.length)) : 0;
+  verdict = { flow: flowName(pending), score, guess: guess.map(short), actual: actual.map(short), at: (/* @__PURE__ */ new Date()).toISOString(), hit };
+  try {
+    const all = JSON.parse(localStorage.getItem("flowscope.rounds") || "[]");
+    all.push({ flow: verdict.flow, score, guess: verdict.guess, actual: verdict.actual, at: verdict.at });
+    localStorage.setItem("flowscope.rounds", JSON.stringify(all.slice(-200)));
+  } catch {
+  }
+  try {
+    window.dispatchEvent(new CustomEvent("flowscope:predict", { detail: { flow: verdict.flow, score, guess: verdict.guess, actual: verdict.actual, at: verdict.at } }));
+  } catch {
+  }
+  const first = pending;
+  pending = null;
+  guess = [];
+  selected = null;
+  cur = null;
+  queue = hops.filter((h) => h.n >= first && nodes.has(h.from) && nodes.has(h.to));
+  if (manual) allow = 1;
+  if (hintEl) hintEl.textContent = `Predict score ${score}%. Watch the real flow play.`;
+  dirty = true;
+  kick();
+}
+function setPredict(v) {
+  predicting = v;
+  try {
+    localStorage.setItem("flowscope.predict", v ? "1" : "0");
+  } catch {
+  }
+  if (!v && pending != null) {
+    const p = pending;
+    pending = null;
+    queue = hops.filter((h) => h.n >= p);
+  }
+  guess = [];
+  verdict = null;
+  if (hintEl) hintEl.textContent = v ? "Predict on: click something in your app, then guess where its data goes" : "click a node to filter, a row for details";
+  dirty = true;
+  kick();
+}
 let view = window;
 let pop = null;
 let hintEl = null;
@@ -487,7 +581,17 @@ function buildPanel(open) {
     size.textContent = panel.classList.toggle("max") ? "Shrink" : "Expand";
     kick();
   });
+  const pred = btn("Predict", "Guess the path of each flow before it plays, and get a score", () => {
+    setPredict(!predicting);
+    pred.classList.toggle("on", predicting);
+    chk.style.display = predicting ? "" : "none";
+  });
+  pred.classList.toggle("on", predicting);
+  const chk = btn("Check", "Score your guess and play the real flow", check);
+  chk.style.display = predicting ? "" : "none";
   head.append(
+    pred,
+    chk,
     btn("Replay", "Play the last flow again from your last click", replay),
     btn("Step", "Move the sphere one hop (switches to Manual)", () => {
       if (!manual) mode.click();
@@ -514,6 +618,12 @@ function buildPanel(open) {
     const r = canvas.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
     const hit = [...nodes.values()].find((n) => Math.abs(x - n.x) < n.w / 2 && Math.abs(y - n.y) < 14);
+    if (pending != null) {
+      if (hit && hit.kind !== "user") guess.push(hit.id);
+      dirty = true;
+      kick();
+      return;
+    }
     filter = hit && filter !== hit.id ? hit.id : null;
     hint.textContent = filter ? `showing only: ${nodes.get(filter).label} (click it again to clear)` : "click a node to filter, a row for details";
     dirty = true;
@@ -523,7 +633,7 @@ function buildPanel(open) {
     const r = canvas.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
     const hit = [...nodes.values()].find((n) => Math.abs(x - n.x) < n.w / 2 && Math.abs(y - n.y) < 14);
-    canvas.title = hit ? `${META[hit.kind].title}: ${hit.label} (${hit.hits} hits)` : "";
+    canvas.title = hit ? `${META[hit.kind].title}: ${hit.label}` + (pending == null ? ` (${hit.hits} hits)` : "") : "";
   };
   if (!keyBound) {
     keyBound = true;
@@ -587,6 +697,9 @@ function clear() {
   selected = null;
   active = 0;
   dirty = true;
+  pending = null;
+  guess = [];
+  verdict = null;
   kick();
 }
 function replay() {
@@ -678,9 +791,9 @@ function draw(t) {
     g.fillStyle = META[n.kind].color;
     g.fillText(META[n.kind].title.toUpperCase(), n.tx, 12);
   }
-  for (const e of edges.values()) {
+  for (const [key, e] of edges) {
     const a = nodes.get(e.a), b = nodes.get(e.b);
-    if (!a || !b) continue;
+    if (!a || !b || pending != null && !known.has(key)) continue;
     const dim = filter && e.a !== filter && e.b !== filter;
     const live = !!cur && (cur.h.from === e.a && cur.h.to === e.b || cur.h.from === e.b && cur.h.to === e.a);
     const wire = SERVER_SIDE.includes(a.kind) !== SERVER_SIDE.includes(b.kind);
@@ -763,6 +876,28 @@ function draw(t) {
     g.fillText(fit(g, n.label, n.w - 8), n.x, n.y + 0.5);
     g.globalAlpha = 1;
   }
+  if (pending != null || verdict) {
+    const order = pending != null ? guess : [];
+    g.font = "700 10px system-ui, sans-serif";
+    order.forEach((id, i) => {
+      const n = nodes.get(id);
+      if (!n) return;
+      const bx2 = n.x + n.w / 2 - 4 - 9 * order.slice(0, i).filter((x) => x === id).length, by = n.y - 12;
+      g.fillStyle = "#f5c451";
+      g.beginPath();
+      g.arc(bx2, by, 7, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#0f1419";
+      g.fillText(String(i + 1), bx2, by + 0.5);
+    });
+    if (pending != null) {
+      g.font = "11px system-ui, sans-serif";
+      g.textAlign = "left";
+      g.fillStyle = "#f5c451";
+      g.fillText(`Guess ${guess.length} step${guess.length === 1 ? "" : "s"}. Click nodes in order, then press Check.`, 8, c.clientHeight - 9);
+      g.textAlign = "center";
+    }
+  }
   if (ball) {
     ball.trail.forEach(([x, y], i) => {
       g.globalAlpha = 0.28 - i * 0.06;
@@ -805,7 +940,7 @@ function short(id) {
 function renderLog() {
   dirty = false;
   const log = root.getElementById("log"), det = root.getElementById("det");
-  const list = hops.filter((h2) => !filter || h2.from === filter || h2.to === filter).slice(-80).reverse();
+  const list = hops.filter((h2) => (pending == null || h2.n < pending) && (!filter || h2.from === filter || h2.to === filter)).slice(-80).reverse();
   log.replaceChildren(
     ...list.map((h2) => {
       const li = el("li", void 0, (h2.err ? "err " : "") + (h2 === selected ? "sel " : "") + (h2.n === active ? "act" : ""));
@@ -822,6 +957,52 @@ function renderLog() {
       return li;
     })
   );
+  if (pending != null) {
+    const undo = el("button", "Undo");
+    undo.onclick = () => {
+      guess.pop();
+      dirty = true;
+      kick();
+    };
+    const reset = el("button", "Start over");
+    reset.onclick = () => {
+      guess = [];
+      dirty = true;
+      kick();
+    };
+    const ol = el("ol");
+    guess.forEach((id, i) => ol.append(el("li", `${i + 1}. ${short(id)}`)));
+    det.replaceChildren(
+      el("h4", `Predict: ${flowName(pending)}`),
+      el("p", "The flow is recorded but hidden. Click the nodes its data will reach, in order (code, state, network, server, database). Then press Check in the header."),
+      ol,
+      undo,
+      reset
+    );
+    return;
+  }
+  if (verdict && !selected) {
+    const v = verdict;
+    const rows = el("ol");
+    v.actual.forEach((a, i) => {
+      const li = el("li", `${v.hit[i] ? "\u2713" : "\u2717"} ${i + 1}. ${a}`);
+      if (!v.hit[i]) li.className = "err";
+      rows.append(li);
+    });
+    const cmd = `quest.py trace ${v.score} --flow "${v.flow.replace(/"/g, "'")}"`;
+    const copy = el("button", "Copy quest command");
+    copy.title = cmd;
+    copy.onclick = () => {
+      navigator.clipboard?.writeText(cmd).then(() => copy.textContent = "Copied", () => copy.textContent = cmd);
+    };
+    det.replaceChildren(
+      el("h4", `Score ${v.score}%  \xB7  ${v.flow}`),
+      el("p", `You guessed ${v.guess.length} step${v.guess.length === 1 ? "" : "s"}; the real flow had ${v.actual.length}. \u2717 marks the steps you missed. Click a row in the list to study a hop.`),
+      rows,
+      copy
+    );
+    return;
+  }
   const h = selected ?? list.find((x) => x.n === active) ?? list[0];
   if (!h) {
     det.replaceChildren(el("p", "Each row is one hop of data. Select one to see what moved and why."));
@@ -840,6 +1021,12 @@ function start(opts = {}) {
   if (opts.http !== false) patchHttp();
   if (opts.dom !== false) patchDom();
   if (opts.nav !== false) patchNav();
+  let saved = null;
+  try {
+    saved = localStorage.getItem("flowscope.predict");
+  } catch {
+  }
+  predicting = opts.predict ?? saved === "1";
   const go = () => buildPanel(opts.open !== false);
   if (document.body) go();
   else document.addEventListener("DOMContentLoaded", go);
